@@ -287,6 +287,16 @@ func (lp *Lenspath) traverseMap(value any, view int, details *TraversalDetails) 
 					// Set the newly created slice in the map
 					reflect.ValueOf(value).SetMapIndex(key, reflect.ValueOf(newSlice))
 					return nil, nil
+				} else if details.settable {
+					// Next segment is a map key, create a nested map
+					newMap := make(map[string]any)
+					_, err = lp.recurse(newMap, view+1, details)
+					if err != nil {
+						return nil, err
+					}
+					// Set the newly created map in the parent map
+					reflect.ValueOf(value).SetMapIndex(key, reflect.ValueOf(newMap))
+					return nil, nil
 				}
 			}
 			return nil, nil
