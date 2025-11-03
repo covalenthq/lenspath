@@ -3,6 +3,7 @@ package lenspath
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 )
 
 type Lens = string
@@ -77,50 +78,96 @@ func (lp *Lenspath) recurse(data any, view int, details *TraversalDetails) (any,
 
 	switch kind {
 	case reflect.Map:
-		lp.traverseMap(data, view, details)
+		return lp.traverseMap(data, view, details)
 
 	case reflect.Slice, reflect.Array:
 		if lp.path(view) == "*" {
-			lp.traverseSlice(data, view, details)
-		} else {
-			return nil, NewInvalidLensPathErr(view, ArrayExpectedErr)
+			return lp.traverseSlice(data, view, details)
 		}
+		// Try to parse as numeric index
+		if idx, err := strconv.Atoi(lp.path(view)); err == nil {
+			return lp.traverseSliceIndex(data, view, idx, details)
+		}
+		return nil, NewInvalidLensPathErr(view, ArrayExpectedErr)
 
 	case reflect.Struct:
 		nestv := reflect.ValueOf(data).FieldByName(lp.path(view))
 		if !nestv.IsValid() || nestv.IsZero() {
 			if lp.atLeaf(view) {
-				details.callback(nil)
+				return details.callback(nil), nil
 			}
-		} else {
-			lp.recurse(nestv.Interface(), view+1, details)
+			return nil, nil
 		}
+		return lp.recurse(nestv.Interface(), view+1, details)
 
 	case reflect.Ptr:
-		lp.recurse(reflect.ValueOf(data).Elem().Interface(), view, details)
+		ptr := reflect.ValueOf(data)
+		if ptr.IsNil() {
+			return nil, nil
+		}
+		return lp.recurse(ptr.Elem().Interface(), view, details)
 
 	default:
 		return nil, fmt.Errorf("unhandled case: %T", data)
 	}
-
-	return nil, nil
-
 }
 
-func (lp *Lenspath) traverseSlice(value any, view int, details *TraversalDetails) {
+func (lp *Lenspath) traverseSlice(value any, view int, details *TraversalDetails) (any, error) {
 	// return []any if the array is not homogeneous (some lens gets return nil for example
 	// or the map entries have different types for same keys)
 	// else if array is homogeneous, return []<type> (e.g. []string)
 
 	arr := reflect.ValueOf(value)
 	if arr.Len() == 0 {
-		lp.recurse(nil, view+1, details)
-		return
+		return lp.recurse(nil, view+1, details)
 	}
 
 	for j := 0; j < arr.Len(); j++ {
-		lp.recurse(arr.Index(j).Interface(), view+1, details)
+		newVal, err := lp.recurse(arr.Index(j).Interface(), view+1, details)
+		if err != nil {
+			return nil, err
+		}
+
+		if details.settable && lp.atLeaf(view) && arr.Index(j).CanSet() {
+			if newVal == nil {
+				arr.Index(j).Set(reflect.Zero(arr.Index(j).Type()))
+			} else {
+				arr.Index(j).Set(reflect.ValueOf(newVal))
+			}
+		}
 	}
+
+	return nil, nil
+}
+
+func (lp *Lenspath) traverseSliceIndex(value any, view int, index int, details *TraversalDetails) (any, error) {
+	arr := reflect.ValueOf(value)
+	
+	// Check bounds
+	if index < 0 || index >= arr.Len() {
+		return nil, fmt.Errorf("lenspath: index %d out of bounds for array of length %d", index, arr.Len())
+	}
+
+	elem := arr.Index(index)
+	
+	if lp.atLeaf(view) {
+		// We're at the leaf - get or set the value
+		if details.settable {
+			newVal := details.callback(elem.Interface())
+			if elem.CanSet() {
+				if newVal == nil {
+					elem.Set(reflect.Zero(elem.Type()))
+				} else {
+					elem.Set(reflect.ValueOf(newVal))
+				}
+			}
+			return newVal, nil
+		}
+		return details.callback(elem.Interface()), nil
+	}
+	
+	// Continue recursing
+	return lp.recurse(elem.Interface(), view+1, details)
 }
 
 func (lp *Lenspath) traverseMap(value any, view int, details *TraversalDetails) (any, error) {
